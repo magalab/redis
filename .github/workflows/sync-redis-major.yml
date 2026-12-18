@@ -61,8 +61,6 @@ jobs:
       - name: Merge official release into main
         id: merge
         shell: bash
-        env:
-          UPSTREAM_BRANCH: ${{ steps.upstream.outputs.branch }}
         run: |
           set -euo pipefail
 
@@ -105,37 +103,10 @@ jobs:
           git fetch --no-tags origin unstable
           git fetch --no-tags upstream \
             '+refs/heads/unstable:refs/remotes/upstream/unstable'
-          git switch --detach origin/unstable
-
-          if git merge-base --is-ancestor HEAD refs/remotes/upstream/unstable; then
-            # Once unstable is reset to upstream, keep it byte-for-byte aligned
-            # with fast-forward updates and do not create downstream commits.
-            git merge --ff-only refs/remotes/upstream/unstable
-          else
-            # One-time compatibility path for the existing diverged branch.
-            if ! git merge --no-ff --no-edit refs/remotes/upstream/unstable; then
-              git merge --abort || true
-              echo 'Upstream unstable merge has conflicts; unstable was not changed.' >&2
-              exit 1
-            fi
-
-            # Keep downstream maintenance files on main only.
-            rm -f \
-              .github/workflows/publish-ghcr.yml \
-              .github/workflows/sync-redis-major.yml \
-              docker/Dockerfile.runtime \
-              docker/Dockerfile.runtime-alpine \
-              docker/docker-entrypoint.sh
-
-            git add -A
-            if ! git diff --cached --quiet; then
-              git config user.name 'github-actions[bot]'
-              git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-              git commit -m 'Keep unstable aligned with upstream'
-            fi
-          fi
-
-          git push origin HEAD:unstable
+          # unstable is an upstream mirror, so do not merge downstream commits
+          # or retain maintenance files from main.
+          git push --force-with-lease origin \
+            refs/remotes/upstream/unstable:refs/heads/unstable
 
       - name: Create and push matching release tag
         id: tag
@@ -144,16 +115,30 @@ jobs:
         run: |
           set -euo pipefail
 
-          remote_tag=$(git ls-remote origin "refs/tags/${RELEASE_TAG}" | awk '{print $1}')
-          if [ -n "$remote_tag" ]; then
-            echo "Release tag ${RELEASE_TAG} already exists on origin; leaving it unchanged."
-            echo 'created=false' >> "$GITHUB_OUTPUT"
-            exit 0
+          upstream_tag_ref="refs/remotes/upstream/tags/${RELEASE_TAG}"
+          upstream_sha=$(git rev-parse "${upstream_tag_ref}^{commit}")
+          remote_refs=$(git ls-remote origin \
+            "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}")
+          remote_sha=$(printf '%s\n' "$remote_refs" |
+            awk '$2 ~ /\^\{\}$/ {print $1; exit}')
+          if [ -z "$remote_sha" ]; then
+            remote_sha=$(printf '%s\n' "$remote_refs" |
+              awk -v ref="refs/tags/${RELEASE_TAG}" '$2 == ref {print $1; exit}')
           fi
 
-          git tag "$RELEASE_TAG" HEAD
-          git push origin "refs/tags/${RELEASE_TAG}"
-          echo 'created=true' >> "$GITHUB_OUTPUT"
+          if [ -n "$remote_sha" ]; then
+            if [ "$remote_sha" != "$upstream_sha" ]; then
+              echo "Release tag ${RELEASE_TAG} points to ${remote_sha}, expected ${upstream_sha}." >&2
+              exit 1
+            fi
+            echo 'created=false' >> "$GITHUB_OUTPUT"
+            echo "Release tag ${RELEASE_TAG} already points to ${upstream_sha}."
+          else
+            git tag "$RELEASE_TAG" "$upstream_tag_ref"
+            git push origin "refs/tags/${RELEASE_TAG}"
+            echo 'created=true' >> "$GITHUB_OUTPUT"
+            echo "Created release tag ${RELEASE_TAG} at ${upstream_sha}."
+          fi
 
       - name: Trigger GHCR build for release tag
         if: steps.tag.outputs.created == 'true'
